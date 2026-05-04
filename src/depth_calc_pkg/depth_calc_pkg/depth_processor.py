@@ -4,95 +4,85 @@ from rclpy.node import Node
 from sensor_msgs.msg import Image
 from cv_bridge import CvBridge
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+from scipy.spatial.transform import Rotation as R
 
-class WheelPathHeightAnalyzer(Node):
+class PrecisionHeightAnalyzer(Node):
     def __init__(self):
-        super().__init__('wheel_path_height_analyzer')
+        super().__init__('precision_height_analyzer')
         self.bridge = CvBridge()
 
-        # [QoS 매칭] S100D 데이터시트 및 실제 토픽 정보 반영
+        # [1] QoS 설정 (Reliable + Transient_Local 매칭)
         custom_qos = QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
             depth=10
         )
 
-        # [카메라 내적 파라미터 Fallback]
-        self.width, self.height = 640, 480
+        # [2] 하드웨어 파라미터 (단위: m)[cite: 1, 2]
+        self.cam_height = 0.200    # 200mm
+        self.tilt_angle = np.radians(45.0) # 하향 45도
+        
+        # 내적 파라미터 Fallback[cite: 2]
         self.fx, self.fy = 560.0, 560.0
         self.cx, self.cy = 320.0, 240.0
-        self.u_grid, self.v_grid = np.meshgrid(np.arange(self.width), np.arange(self.height))
-
-        # [장착 파라미터] (단위: m)
-        self.cam_height = 0.200    # 200mm
-        self.cam_tilt_deg = 45.0   # 45도 하향
-        
-        # [분석 ROI 설정]
-        # 중심 75mm 기준 좌우 10mm 폭 (65mm~85mm)
-        self.roi_y_min = 0.065 
-        self.roi_y_max = 0.085
-        self.grid_size = 0.020     # 20mm 격자
+        self.u_grid, self.v_grid = np.meshgrid(np.arange(640), np.arange(480))
 
         self.depth_sub = self.create_subscription(
             Image, '/cubeeye_camera_node/depth', self.depth_callback, custom_qos)
-
-        self.get_logger().info('★★★ 20mm 격자 높이 분석 모드 시작 ★★★')
+        
+        self.get_logger().info('★★★ 정밀 지면 높이 분석기 (부호 보정판) 기동 ★★★')
 
     def depth_callback(self, msg):
         try:
-            raw_depth = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough').astype(np.float32)
-            # 데이터시트상 0.2m~4.0m 측정 범위 반영
-            depth_m = raw_depth / 1000.0 
-        except Exception: return
+            raw = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough').astype(np.float32)
+            depth = raw / 1000.0 if np.max(raw) > 10.0 else raw
+        except: return
 
-        valid = (depth_m > 0.05) & (depth_m < 2.0)
-        if np.count_nonzero(valid) < 100: return
+        # 유효 범위 필터 (0.1m ~ 1.5m)[cite: 2]
+        valid = (depth > 0.1) & (depth < 1.5)
+        if np.count_nonzero(valid) < 50: return
 
-        # [3D 변환]
-        z_c = depth_m[valid]
+        # 3D 투영
+        z_c = depth[valid]
         x_c = (self.u_grid[valid] - self.cx) * z_c / self.fx
         y_c = (self.v_grid[valid] - self.cy) * z_c / self.fy
+        pts_c = np.stack((x_c, y_c, z_c), axis=1)
 
-        rad = np.radians(self.cam_tilt_deg)
-        cos_a, sin_a = np.cos(rad), np.sin(rad)
+        # [핵심 수정] 회전 행렬 방향 보정: 숙여진 카메라를 들기 위해 -tilt_angle 적용[cite: 3]
+        rot_matrix = R.from_euler('x', -self.tilt_angle).as_matrix()
+        pts_r = pts_c @ rot_matrix.T
 
-        # 로봇 중심 좌표계 (X:전방, Y:좌측, Z:높이)
-        x_r = z_c * cos_a + y_c * sin_a
-        y_r = -x_c 
-        z_r = self.cam_height - (z_c * sin_a - y_c * cos_a)
+        # 좌표계 매핑 (X: 전방, Y: 좌측, Z: 지면높이)[cite: 1, 3]
+        X_robot = pts_r[:, 2] 
+        Y_robot = -pts_r[:, 0]
+        # pts_r[:, 1]은 카메라 아래 방향 거리. 평지라면 cam_height(0.2)와 일치해야 함.
+        Z_robot = (self.cam_height - pts_r[:, 1]) * 1000.0 # m -> mm 변환
 
-        # 왼쪽 바퀴 궤적 데이터 필터링
-        left_mask = (y_r >= self.roi_y_min) & (y_r <= self.roi_y_max)
+        # 바퀴 궤적 분석 (좌측 75mm 기준)
+        self.analyze_track(X_robot, Y_robot, Z_robot, "Left", 0.075)
+
+    def analyze_track(self, X, Y, Z, side, y_target):
+        mask = (Y >= y_target - 0.01) & (Y <= y_target + 0.01)
+        if np.count_nonzero(mask) < 5: return
+
+        x_track, z_track = X[mask], Z[mask]
         
-        if np.any(left_mask):
-            self.analyze_grid_heights(x_r[left_mask], z_r[left_mask], "Left")
-
-    def analyze_grid_heights(self, x_pts, z_pts, side):
-        # 전방 10mm부터 910mm까지 20mm 간격으로 중앙점 설정
-        dist_centers = np.arange(10, 910, 20) # 10, 30, 50, ..., 890
-        
-        result_log = [f"--- {side} Track Heights (mm) ---"]
-        
-        for center_mm in dist_centers:
-            # 해당 20mm 정사각형 영역의 경계 계산 (m 단위)
-            bin_min = (center_mm - 10) / 1000.0
-            bin_max = (center_mm + 10) / 1000.0
-            
-            mask = (x_pts >= bin_min) & (x_pts < bin_max)
-            
-            if np.any(mask):
-                avg_h_mm = np.mean(z_pts[mask]) * 1000.0
-                result_log.append(f"{center_mm}mm: {avg_h_mm:.1f}mm")
+        # 10mm, 30mm, ..., 290mm 격자 분석
+        centers = np.arange(10, 310, 20)
+        logs = []
+        for c in centers:
+            g_mask = (x_track >= (c-10)/1000.0) & (x_track < (c+10)/1000.0)
+            if np.any(g_mask):
+                val = np.mean(z_track[g_mask])
+                logs.append(f"{c}mm:{val:.1f}mm")
             else:
-                # 데이터가 없는 구간 (카메라 사각지대 등)[cite: 2]
-                result_log.append(f"{center_mm}mm: No Data")
-
-        # 터미널에 한 번에 출력 (너무 길면 상위 10개 정도만 출력하도록 조절 가능)
-        self.get_logger().info("\n".join(result_log[:15]), throttle_duration_sec=1.0)
+                logs.append(f"{c}mm:N/D")
+        
+        self.get_logger().info(f"[{side}] " + " | ".join(logs), throttle_duration_sec=0.5)
 
 def main(args=None):
     rclpy.init(args=args)
-    node = WheelPathHeightAnalyzer()
+    node = PrecisionHeightAnalyzer()
     try: rclpy.spin(node)
     except KeyboardInterrupt: pass
     finally:
