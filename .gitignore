@@ -1,0 +1,15 @@
+# ROS 2 빌드 결과물 무시
+build/
+install/
+log/
+
+# 파이썬 캐시 파일 무시
+**/__pycache__/
+*.pyc
+
+# VS Code 설정 무시
+.vscode/
+
+# 사용자 설정 및 기타
+.built_by
+COLCON_IGNORE
