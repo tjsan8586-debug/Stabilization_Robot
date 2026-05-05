@@ -1,90 +1,131 @@
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, Imu
+from std_msgs.msg import Float32MultiArray
 from cv_bridge import CvBridge
-from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+from rclpy.qos import qos_profile_sensor_data
 from scipy.spatial.transform import Rotation as R
 
-class PrecisionHeightAnalyzer(Node):
+class OptimizedDownsampledEngine(Node):
     def __init__(self):
-        super().__init__('precision_height_analyzer')
+        super().__init__('optimized_downsampled_engine')
         self.bridge = CvBridge()
+        
+        # [1] 기본 물리 설정
+        self.cam_height = 0.200    # 200mm
+        self.tilt_angle = np.radians(45.0) 
+        self.wheel_y_offset = 0.075 
+        
+        self.current_quat = None
 
-        # [1] QoS 설정 (Reliable + Transient_Local 매칭)
-        custom_qos = QoSProfile(
-            reliability=ReliabilityPolicy.RELIABLE,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL,
-            depth=10
+        # [2] 좌표 변환 사전 계산
+        # Optical -> Robot Base
+        self.R_opt_to_robot = np.array([
+            [0, 0, 1],   # Robot X = Opt Z
+            [-1, 0, 0],  # Robot Y = -Opt X
+            [0, -1, 0]   # Robot Z = -Opt Y
+        ])
+
+        # 보정 회전축 수정 (클로드의 의견과 실제 결과값 -300을 고려하여 부호 반전)
+        # 여기서 부호가 틀리면 바닥이 위로 솟거나 아래로 꺼집니다.
+        self.R_mount_T = R.from_euler('y', -self.tilt_angle).as_matrix().T
+
+        # [3] 카메라 파라미터 및 그리드
+        self.fx, self.fy, self.cx, self.cy = 560.0, 560.0, 320.0, 240.0
+        self.u_grid, self.v_grid = np.meshgrid(
+            np.arange(0, 640, 2), 
+            np.arange(0, 480, 2)
         )
 
-        # [2] 하드웨어 파라미터 (단위: m)[cite: 1, 2]
-        self.cam_height = 0.200    # 200mm
-        self.tilt_angle = np.radians(45.0) # 하향 45도
+        self.imu_sub = self.create_subscription(Imu, '/imu/data', self.imu_callback, qos_profile_sensor_data)
+        self.depth_sub = self.create_subscription(Image, '/cubeeye_camera_node/depth', self.depth_callback, qos_profile_sensor_data)
+        self.height_pub = self.create_publisher(Float32MultiArray, '/robot/wheel_path_heights', 10)
         
-        # 내적 파라미터 Fallback[cite: 2]
-        self.fx, self.fy = 560.0, 560.0
-        self.cx, self.cy = 320.0, 240.0
-        self.u_grid, self.v_grid = np.meshgrid(np.arange(640), np.arange(480))
+        self.get_logger().info('★★★ 좌표계 긴급 교정 엔진 기동 (V4) ★★★')
 
-        self.depth_sub = self.create_subscription(
-            Image, '/cubeeye_camera_node/depth', self.depth_callback, custom_qos)
-        
-        self.get_logger().info('★★★ 정밀 지면 높이 분석기 (부호 보정판) 기동 ★★★')
+    def imu_callback(self, msg):
+        q = msg.orientation
+        if q.w == 0.0: return
+        self.current_quat = [q.x, q.y, q.z, q.w]
 
     def depth_callback(self, msg):
+        if self.current_quat is None:
+            return
+
         try:
-            raw = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough').astype(np.float32)
-            depth = raw / 1000.0 if np.max(raw) > 10.0 else raw
-        except: return
+            # 1. 다운샘플링 및 변환
+            raw = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough').astype(np.float32)[::2, ::2]
 
-        # 유효 범위 필터 (0.1m ~ 1.5m)[cite: 2]
-        valid = (depth > 0.1) & (depth < 1.5)
-        if np.count_nonzero(valid) < 50: return
+            if msg.encoding in ('16UC1', '16SC1'):
+                depth_m = raw / 1000.0
+            elif msg.encoding == '32FC1':
+                depth_m = raw
+            else:
+                depth_m = raw / 1000.0 if np.nanmean(raw[raw>0]) > 50.0 else raw
+        except:
+            return
 
-        # 3D 투영
-        z_c = depth[valid]
+        # 필터링
+        valid = (depth_m > 0.2) & (depth_m < 2.0)
+        if np.sum(valid) < 100: return # 유효 포인트 너무 적으면 스킵
+
+        # [3] 3D 투영 및 회전 (순서대로 적용)
+        z_c = depth_m[valid]
         x_c = (self.u_grid[valid] - self.cx) * z_c / self.fx
         y_c = (self.v_grid[valid] - self.cy) * z_c / self.fy
         pts_c = np.stack((x_c, y_c, z_c), axis=1)
 
-        # [핵심 수정] 회전 행렬 방향 보정: 숙여진 카메라를 들기 위해 -tilt_angle 적용[cite: 3]
-        rot_matrix = R.from_euler('x', -self.tilt_angle).as_matrix()
-        pts_r = pts_c @ rot_matrix.T
-
-        # 좌표계 매핑 (X: 전방, Y: 좌측, Z: 지면높이)[cite: 1, 3]
-        X_robot = pts_r[:, 2] 
-        Y_robot = -pts_r[:, 0]
-        # pts_r[:, 1]은 카메라 아래 방향 거리. 평지라면 cam_height(0.2)와 일치해야 함.
-        Z_robot = (self.cam_height - pts_r[:, 1]) * 1000.0 # m -> mm 변환
-
-        # 바퀴 궤적 분석 (좌측 75mm 기준)
-        self.analyze_track(X_robot, Y_robot, Z_robot, "Left", 0.075)
-
-    def analyze_track(self, X, Y, Z, side, y_target):
-        mask = (Y >= y_target - 0.01) & (Y <= y_target + 0.01)
-        if np.count_nonzero(mask) < 5: return
-
-        x_track, z_track = X[mask], Z[mask]
+        # 1) 광학축 -> 로봇축 재배치
+        pts_robot_raw = pts_c @ self.R_opt_to_robot.T
         
-        # 10mm, 30mm, ..., 290mm 격자 분석
-        centers = np.arange(10, 310, 20)
-        logs = []
+        # 2) 장착각 보정 (수평화)
+        pts_leveled = pts_robot_raw @ self.R_mount_T
+        
+        # 3) IMU 보정
+        R_imu_inv = R.from_quat(self.current_quat).as_matrix().T
+        pts_world = pts_leveled @ R_imu_inv
+
+        # [4] 지면 높이 가산
+        X_w = pts_world[:, 0]
+        Y_w = pts_world[:, 1]
+        Z_w = pts_world[:, 2] + self.cam_height
+
+        # [5] 데이터 추출
+        left_h = self.get_path_heights(X_w, Y_w, Z_w, self.wheel_y_offset)
+        right_h = self.get_path_heights(X_w, Y_w, Z_w, -self.wheel_y_offset)
+        
+        # ROS 2 메시지 발행 (리스트 합치기)
+        full_data = left_h + right_h
+        self.height_pub.publish(Float32MultiArray(data=full_data))
+
+    def get_path_heights(self, X, Y, Z, y_target):
+        mask = (Y >= y_target - 0.04) & (Y <= y_target + 0.04)
+        x_p, z_p = X[mask], Z[mask]
+        
+        centers = np.arange(10, 1010, 50)
+        heights = []
+        
         for c in centers:
-            g_mask = (x_track >= (c-10)/1000.0) & (x_track < (c+10)/1000.0)
-            if np.any(g_mask):
-                val = np.mean(z_track[g_mask])
-                logs.append(f"{c}mm:{val:.1f}mm")
+            g_mask = (x_p >= (c-25)/1000.0) & (x_p < (c+25)/1000.0)
+            pts_in_bin = z_p[g_mask]
+            
+            if len(pts_in_bin) >= 3:
+                # 안전하게 파이썬 표준 float으로 변환
+                val = float(np.nanmean(pts_in_bin) * 1000.0)
+                heights.append(val)
             else:
-                logs.append(f"{c}mm:N/D")
-        
-        self.get_logger().info(f"[{side}] " + " | ".join(logs), throttle_duration_sec=0.5)
+                heights.append(float('nan'))
+                
+        return heights
 
-def main(args=None):
-    rclpy.init(args=args)
-    node = PrecisionHeightAnalyzer()
-    try: rclpy.spin(node)
-    except KeyboardInterrupt: pass
+def main():
+    rclpy.init()
+    node = OptimizedDownsampledEngine()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
     finally:
         node.destroy_node()
         rclpy.shutdown()
