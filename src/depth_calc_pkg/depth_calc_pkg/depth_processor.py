@@ -1,10 +1,3 @@
-"""
-OptimizedDownsampledEngine V6 (Z축 반전 원인 해결)
-수정 사항:
-  [Fix 1] 장착각 보정 복구: -self.tilt_angle (지면을 수평으로 펴는 정상적인 축 회전)
-  [Fix 2] IMU 역보정 비활성화: IMU 좌표계 불일치로 인해 Z축(위아래)이 180도 뒤집히는 현상 차단
-"""
-
 import numpy as np
 import rclpy
 from rclpy.node import Node
@@ -21,20 +14,23 @@ class OptimizedDownsampledEngine(Node):
 
         # ── 기본 물리 설정 ──────────────────────────────────────
         self.cam_height     = 0.200             # 카메라 장착 높이: 200mm
-        self.tilt_angle     = np.radians(45.0)  # 하향 장착각: 45도
+        self.tilt_angle     = np.radians(45.0)  # 하향 장착각: 45도 (pi/4)
         self.wheel_y_offset = 0.075             # 바퀴 중심: ±75mm
 
         self.current_quat = None
 
         # ── 좌표 변환 행렬 사전 계산 ────────────────────────────
+        # 1. 카메라 광학계 -> 로봇 베이스 좌표계 (X: 앞, Y: 왼쪽, Z: 위)
         self.R_opt_to_robot = np.array([
             [ 0,  0,  1],
             [-1,  0,  0],
             [ 0, -1,  0]
         ])
 
-        # [Fix 1] 장착각 보정: 다시 -45도로 복구 (이전 코드가 지면 평탄화에는 정답이었습니다)
-        self.R_mount_T = R.from_euler('y', -self.tilt_angle).as_matrix().T
+        # [알고리즘 교정] 장착각 보정: +45도 회전 (self.tilt_angle)
+        # 로봇 좌표계에서 카메라가 45도 숙여져(Pitch Down) 있으므로, 
+        # 이를 평탄화하려면 Y축 기준으로 +45도 회전을 적용해야 합니다.
+        self.R_mount_T = R.from_euler('y', self.tilt_angle).as_matrix().T
 
         # ── 카메라 내적 파라미터 및 픽셀 그리드 ────────────────
         self.fx, self.fy = 560.0, 560.0
@@ -55,7 +51,7 @@ class OptimizedDownsampledEngine(Node):
             Float32MultiArray, '/robot/wheel_path_heights', 10)
 
         self.get_logger().info(
-            '★★★ OptimizedDownsampledEngine 기동 (IMU Z축 반전 차단) ★★★'
+            '★★★ OptimizedDownsampledEngine 기동 (0.1m 필터링 & 장착각 알고리즘 교정 완료) ★★★'
         )
 
     def imu_callback(self, msg):
@@ -85,7 +81,8 @@ class OptimizedDownsampledEngine(Node):
             self.get_logger().error(f'Depth 변환 실패: {e}')
             return
 
-        valid = (depth_m > 0.2) & (depth_m < 2.0)
+        # [수정됨] 유효 데이터 필터링: 0.1m ~ 2.0m 구간
+        valid = (depth_m > 0.1) & (depth_m < 2.0)
         if np.sum(valid) < 100:
             return
 
@@ -94,14 +91,12 @@ class OptimizedDownsampledEngine(Node):
         y_c = (self.v_grid[valid] - self.cy) * z_c / self.fy
         pts_c = np.stack((x_c, y_c, z_c), axis=1)
 
-        # 4-1. 축 재정렬
+        # 4-1. 축 재정렬 (Optical -> Robot Base)
         pts_robot = pts_c @ self.R_opt_to_robot.T
 
-        # 4-2. 장착각 보정 (이제 지면이 완벽히 수평으로 펴짐)
+        # 4-2. 장착각 보정 (교정된 +45도 회전 행렬 적용)
         pts_leveled = pts_robot @ self.R_mount_T
 
-        # [Fix 2] IMU 역보정 무시 (IMU가 세상을 뒤집는 문제 차단)
-        # 나중에 IMU의 Roll/Pitch만 추출하는 안전한 로직이 추가되기 전까지는 카메라 기구학만 신뢰합니다.
         pts_world = pts_leveled 
 
         X_w = pts_world[:, 0]
@@ -134,8 +129,12 @@ class OptimizedDownsampledEngine(Node):
 
         return heights
 
-def main():
-    rclpy.init()
+# ==========================================
+# 추가된 진입점(Entry Point) 부분입니다.
+# 이 부분이 있어야 ROS 2가 노드를 실행할 수 있습니다.
+# ==========================================
+def main(args=None):
+    rclpy.init(args=args)
     node = OptimizedDownsampledEngine()
     try:
         rclpy.spin(node)
