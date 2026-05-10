@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import LaserScan
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+import math
+
+class RotaryStabilizer(Node):
+    def __init__(self):
+        super().__init__('rotary_stabilizer')
+        self.sub = self.create_subscription(LaserScan, '/tof_scan', self.control_loop, 10)
+        self.pub = self.create_publisher(JointTrajectory, '/set_joint_trajectory', 10)
+        
+        # 2번 커넥팅 로드의 길이 (URDF 상의 수치를 바탕으로 설정)
+        self.crank_length = 0.05  # 예: 5cm [cite: 2]
+        self.get_logger().info('회전형 스테빌라이징 시스템 가동 시작')
+
+    def control_loop(self, msg):
+        # 1. ToF 센서로 지면과의 거리 측정
+        distance = msg.ranges[len(msg.ranges)//2]
+        
+        # 2. 장애물 높이 계산 (기준 거리 0.2m에서 줄어든 만큼이 높이)
+        obstacle_h = max(0.0, 0.2 - distance)
+        
+        if obstacle_h > 0:
+            # 3. 삼각함수를 이용해 필요한 회전 각도(Radian) 계산
+            # 장애물 높이만큼 바퀴를 들기 위한 커넥팅 로드의 각도를 구합니다.
+            target_angle = math.asin(min(1.0, obstacle_h / self.crank_length))
+            
+            self.get_logger().info(f'장애물 {obstacle_h:.2f}m 감지 -> 로드 {math.degrees(target_angle):.1f}도 회전 명령')
+            self.send_command(target_angle)
+        else:
+            self.send_command(0.0)
+
+    def send_command(self, angle):
+        msg = JointTrajectory()
+        # URDF에 정의된 커넥팅 로드 조인트들 [cite: 9]
+        msg.joint_names = ['fl_crank_joint', 'fr_crank_joint', 'rl_crank_joint', 'rr_crank_joint']
+        
+        p = JointTrajectoryPoint()
+        p.positions = [angle, angle, angle, angle]
+        p.time_from_start.nanosec = 50000000 # 0.05초 안에 기민하게 반응
+        
+        msg.points.append(p)
+        self.pub.publish(msg)
+
+def main():
+    rclpy.init()
+    rclpy.spin(RotaryStabilizer())
+    rclpy.shutdown()
+
+if __name__ == '__main__':
+    main()
