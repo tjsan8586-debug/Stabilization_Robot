@@ -13,26 +13,20 @@ class OptimizedDownsampledEngine(Node):
         self.bridge = CvBridge()
 
         # ── 기본 물리 설정 ──────────────────────────────────────
-        self.cam_height     = 0.200             # 카메라 장착 높이: 200mm
-        self.tilt_angle     = np.radians(45.0)  # 하향 장착각: 45도 (pi/4)
-        self.wheel_y_offset = 0.075             # 바퀴 중심: ±75mm
+        self.cam_height     = 0.200             
+        self.tilt_angle     = np.radians(45.0)  
+        self.wheel_y_offset = 0.075             
 
         self.current_quat = None
 
-        # ── 좌표 변환 행렬 사전 계산 ────────────────────────────
-        # 1. 카메라 광학계 -> 로봇 베이스 좌표계 (X: 앞, Y: 왼쪽, Z: 위)
         self.R_opt_to_robot = np.array([
             [ 0,  0,  1],
             [-1,  0,  0],
             [ 0, -1,  0]
         ])
 
-        # [알고리즘 교정] 장착각 보정: +45도 회전 (self.tilt_angle)
-        # 로봇 좌표계에서 카메라가 45도 숙여져(Pitch Down) 있으므로, 
-        # 이를 평탄화하려면 Y축 기준으로 +45도 회전을 적용해야 합니다.
         self.R_mount_T = R.from_euler('y', self.tilt_angle).as_matrix().T
 
-        # ── 카메라 내적 파라미터 및 픽셀 그리드 ────────────────
         self.fx, self.fy = 560.0, 560.0
         self.cx, self.cy = 320.0, 240.0
         self.u_grid, self.v_grid = np.meshgrid(
@@ -50,13 +44,11 @@ class OptimizedDownsampledEngine(Node):
         self.height_pub = self.create_publisher(
             Float32MultiArray, '/robot/wheel_path_heights', 10)
 
-        self.get_logger().info(
-            '★★★ OptimizedDownsampledEngine 기동 (0.1m 필터링 & 장착각 알고리즘 교정 완료) ★★★'
-        )
+        self.get_logger().info('★★★ OptimizedDownsampledEngine 기동 (디버그 모드) ★★★')
 
     def imu_callback(self, msg):
         q = msg.orientation
-        if q.w == 0.0:
+        if q.w == 0.0 and q.x == 0.0 and q.y == 0.0 and q.z == 0.0:
             return
         self.current_quat = [q.x, q.y, q.z, q.w]
 
@@ -81,7 +73,6 @@ class OptimizedDownsampledEngine(Node):
             self.get_logger().error(f'Depth 변환 실패: {e}')
             return
 
-        # [수정됨] 유효 데이터 필터링: 0.1m ~ 2.0m 구간
         valid = (depth_m > 0.1) & (depth_m < 2.0)
         if np.sum(valid) < 100:
             return
@@ -91,18 +82,35 @@ class OptimizedDownsampledEngine(Node):
         y_c = (self.v_grid[valid] - self.cy) * z_c / self.fy
         pts_c = np.stack((x_c, y_c, z_c), axis=1)
 
-        # 4-1. 축 재정렬 (Optical -> Robot Base)
         pts_robot = pts_c @ self.R_opt_to_robot.T
-
-        # 4-2. 장착각 보정 (교정된 +45도 회전 행렬 적용)
         pts_leveled = pts_robot @ self.R_mount_T
 
-        pts_world = pts_leveled 
+        # ── [디버그용] IMU 상태 실시간 출력 ──
+        try:
+            r_imu = R.from_quat(self.current_quat)
+            roll, pitch, yaw = r_imu.as_euler('xyz', degrees=False)
+            
+            deg_roll = np.degrees(roll)
+            deg_pitch = np.degrees(pitch)
+            
+            threshold = np.radians(3.0) 
+            
+            if abs(roll) > threshold or abs(pitch) > threshold:
+                # 0.5초마다 터미널에 현재 보정 상태 출력
+                self.get_logger().info(f'🔄 IMU 보정 작동중 | Roll: {deg_roll:.1f}°, Pitch: {deg_pitch:.1f}°', throttle_duration_sec=0.5)
+                R_imu_correction = R.from_euler('xyz', [-roll, -pitch, 0.0]).as_matrix().T
+                pts_world = pts_leveled @ R_imu_correction
+            else:
+                self.get_logger().info(f'⏸️ IMU 데드존 (무시됨) | Roll: {deg_roll:.1f}°, Pitch: {deg_pitch:.1f}°', throttle_duration_sec=0.5)
+                pts_world = pts_leveled
+                
+        except ValueError as e:
+            self.get_logger().error(f'IMU 쿼터니언 변환 실패: {e}')
+            pts_world = pts_leveled
+        # ─────────────────────────────────────
 
         X_w = pts_world[:, 0]
         Y_w = pts_world[:, 1]
-        
-        # 지면은 pts_world[:,2]에서 -0.2m에 있으므로, 0.2m를 더하면 0mm가 됨.
         Z_w = pts_world[:, 2] + self.cam_height
 
         left_h  = self._get_path_heights(X_w, Y_w, Z_w, +self.wheel_y_offset)
@@ -129,10 +137,6 @@ class OptimizedDownsampledEngine(Node):
 
         return heights
 
-# ==========================================
-# 추가된 진입점(Entry Point) 부분입니다.
-# 이 부분이 있어야 ROS 2가 노드를 실행할 수 있습니다.
-# ==========================================
 def main(args=None):
     rclpy.init(args=args)
     node = OptimizedDownsampledEngine()
