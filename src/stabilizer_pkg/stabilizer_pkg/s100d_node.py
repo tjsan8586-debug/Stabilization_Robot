@@ -1,167 +1,197 @@
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import Image, Imu, PointCloud2
-from nav_msgs.msg import OccupancyGrid
-from cv_bridge import CvBridge
-from sensor_msgs_py import point_cloud2
-import numpy as np
-import cv2
-from scipy.spatial.transform import Rotation as R
+from std_msgs.msg import Float32MultiArray
+from sensor_msgs.msg import Imu
+from collections import deque
+import math
 
-class S100DStabilizerNode(Node):
+# ── 하드웨어 라이브러리 예외 처리 (PC 디버깅 호환용) ──
+try:
+    import RPi.GPIO as GPIO
+    from adafruit_servokit import ServoKit
+except ImportError:
+    # 라이브러리 없을 때 에러 방지용 Mock 클래스들
+    class MockGPIO:
+        BCM = OUT = HIGH = LOW = 0
+        def setmode(self, m): pass
+        def setup(self, p, m): pass
+        def output(self, p, v): pass
+        class PWM:
+            def __init__(self, p, h): pass
+            def start(self, d): pass
+            def stop(self): pass
+    GPIO = MockGPIO()
+    class MockServoKit:
+        def __init__(self, channels): self.servo = [MockServo() for _ in range(channels)]
+    class MockServo:
+        def __init__(self): self.angle = 90.0
+    ServoKit = MockServoKit
+
+class IntegratedTofuController(Node):
     def __init__(self):
-        super().__init__('s100d_stabilizer_node')
+        super().__init__('integrated_tofu_controller')
+
+        # ── 1. 확정 물리 파라미터 설정 ──
+        self.v = 0.5              # 주행 속도 (0.5 m/s 고정)
+        self.wheelbase = 240.0    # 축간거리 (240 mm)
+        self.track_width = 150.0  # 윤거 (150 mm)
+        self.r = 0.0425           # 바퀴 반지름 (42.5 mm -> 0.0425 m)
+        self.e = 8.0              # 편심량 (8.0 mm)
+        self.neutral_angle = 90.0 # 서보모터 중립 각도 (물리 조립 기준점)
+        self.hz = 10              # 제어 주기 (10Hz, 0.1초)
+
+        # ── 2. 지연 샘플 수 계산 (0.1초 주기 기준) ──
+        self.front_delay = int((0.31 / self.v) * self.hz)  # 6 샘플 지연 (0.6초 전)
+        self.rear_delay = int((0.55 / self.v) * self.hz)   # 11 샘플 지연 (1.1초 전)
         
-        # --- [설정] S100D 하드웨어 스펙 (Datasheet 기반) ---
-        # Focal Length: 3.92mm, Pixel Size: 7um -> 560 pixels
-        self.fx = 560.0 
-        self.fy = 560.0
-        self.cx = 320.0  # 640 / 2
-        self.cy = 240.0  # 480 / 2
-        
-        # S100D 유효 거리 (0.2m ~ 4.0m) 
-        self.min_dist = 0.2
-        self.max_dist = 4.0
+        # 지형 데이터 보관용 큐
+        self.left_buffer = deque(maxlen=self.rear_delay + 1)
+        self.right_buffer = deque(maxlen=self.rear_delay + 1)
 
-        # --- [설정] 성능 최적화 파라미터 ---
-        self.scale_factor = 0.25  # 해상도를 1/4로 축소 (160x120으로 처리)
-        self.grid_res = 0.05      # 그리드 지도 한 칸 크기 (5cm)
-        self.map_size = 3.0       # 지도 전체 크기 (3m x 3m)
+        # IMU 및 피드백 게인
+        self.current_pitch = 0.0
+        self.current_roll = 0.0
+        self.kp = 0.5             # 피드백 P 게인
 
-        # --- [설정] Extrinsic (카메라 설치 위치 - 자로 잰 값 수정 필요) ---
-        # 예: 로봇 중심보다 앞 10cm, 높이 5cm
-        self.trans_cam_body = np.array([0.1, 0.0, 0.05]) 
-        
-        # 카메라 좌표계(Z-앞) -> 바디 좌표계(X-앞) 변환 행렬
-        self.rot_cam_body = np.array([
-            [0, 0, 1], 
-            [-1, 0, 0], 
-            [0, -1, 0]
-        ])
+        # ── 3. 주행 DC 모터 하드웨어 핀 및 PWM 설정 ──
+        self.PIN_FL_PWM, self.PIN_FL_DIR = 12, 22
+        self.PIN_FR_PWM, self.PIN_FR_DIR = 13, 23
+        self.PIN_RL_PWM, self.PIN_RL_DIR = 18, 24
+        self.PIN_RR_PWM, self.PIN_RR_DIR = 19, 25
 
-        # --- 초기화 ---
-        self.bridge = CvBridge()
-        self.current_imu_quat = None
+        GPIO.setmode(GPIO.BCM)
+        pins = [self.PIN_FL_PWM, self.PIN_FL_DIR, self.PIN_FR_PWM, self.PIN_FR_DIR,
+                self.PIN_RL_PWM, self.PIN_RL_DIR, self.PIN_RR_PWM, self.PIN_RR_DIR]
+        for pin in pins:
+            GPIO.setup(pin, GPIO.OUT)
 
-        # --- Subscribers ---
-        self.create_subscription(Imu, '/imu/data', self.imu_callback, 10)
-        # S100D SDK가 발행하는 Depth 토픽 이름 확인 필요 (보통 아래와 같음)
-        self.create_subscription(Image, '/camera/depth/image_raw', self.depth_callback, 10)
+        self.pwm_fl = GPIO.PWM(self.PIN_FL_PWM, 1000)
+        self.pwm_fr = GPIO.PWM(self.PIN_FR_PWM, 1000)
+        self.pwm_rl = GPIO.PWM(self.PIN_RL_PWM, 1000)
+        self.pwm_rr = GPIO.PWM(self.PIN_RR_PWM, 1000)
 
-        # --- Publishers ---
-        self.pub_stab_points = self.create_publisher(PointCloud2, '/stabilized_points', 10)
-        self.pub_grid = self.create_publisher(OccupancyGrid, '/local_grid', 10)
+        # 42.5mm 바퀴 기준 0.5m/s 속도를 내기 위한 고정 Duty Cycle 계산 (112.3 RPM)
+        # 모터 최대 RPM을 300으로 가정 시 약 37.4% 출력
+        max_motor_rpm = 300.0
+        target_rpm = (self.v * 60) / (2 * math.pi * self.r)
+        self.driving_duty = (target_rpm / max_motor_rpm) * 100.0
+        self.driving_duty = max(0.0, min(100.0, self.driving_duty))
 
-        self.get_logger().info("S100D Stabilizer Node Started! (fx:560, range:0.2~4.0m)")
-
-    def imu_callback(self, msg):
-        self.current_imu_quat = [msg.orientation.x, msg.orientation.y, msg.orientation.z, msg.orientation.w]
-
-    def depth_callback(self, msg):
-        if self.current_imu_quat is None:
-            return
-
+        # ── 4. 서스펜션 서보모터 드라이버 설정 (PCA9685) ──
         try:
-            # S100D는 16-bit mm 단위 Depth를 출력함 [cite: 869]
-            cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding="passthrough")
+            self.kit = ServoKit(channels=16)
+            self.servo_channels = [0, 1, 2, 3] # FL:0, FR:1, RL:2, RR:3 번 핀
+            self.get_logger().info('✅ PCA9685 서보 드라이버 연결 성공!')
         except Exception as e:
-            self.get_logger().error(f"CV Bridge Error: {e}")
+            self.get_logger().error(f'❌ 서보 드라이버 초기화 실패: {e}')
+
+        # ── 5. ROS 2 통신 설정 (Sensing 노드 토픽 및 IMU 토픽 구독) ──
+        self.height_sub = self.create_subscription(
+            Float32MultiArray, '/robot/wheel_heights', self.height_cb, 10
+        )
+        self.imu_sub = self.create_subscription(
+            Imu, '/imu/data', self.imu_cb, 10
+        )
+
+        # ── 6. 노드 구동과 동시에 0.5m/s 등속 주행 모터 스타트 (출발!) ──
+        self.start_driving()
+
+    def start_driving(self):
+        self.get_logger().info(f'🚀 [등속 주행 시작] 0.5 m/s 전진 시작 (Duty: {self.driving_duty:.1f}%)')
+        GPIO.output(self.PIN_FL_DIR, GPIO.HIGH)
+        GPIO.output(self.PIN_FR_DIR, GPIO.HIGH)
+        GPIO.output(self.PIN_RL_DIR, GPIO.HIGH)
+        GPIO.output(self.PIN_RR_DIR, GPIO.HIGH)
+        
+        self.pwm_fl.start(self.driving_duty)
+        self.pwm_fr.start(self.driving_duty)
+        self.pwm_rl.start(self.driving_duty)
+        self.pwm_rr.start(self.driving_duty)
+
+    def imu_cb(self, msg):
+        # 50Hz 속도로 들어오는 쿼터니언을 오일러 각도(Pitch, Roll)로 변환
+        q = msg.orientation
+        sinr_cosp = 2 * (q.w * q.x + q.y * q.z)
+        cosr_cosp = 1 - 2 * (q.x * q.x + q.y * q.y)
+        self.current_roll = math.degrees(math.atan2(sinr_cosp, cosr_cosp))
+
+        sinp = 2 * (q.w * q.y - q.z * q.x)
+        if abs(sinp) >= 1:
+            self.current_pitch = math.degrees(math.copysign(math.pi / 2, sinp))
+        else:
+            self.current_pitch = math.degrees(math.asin(sinp))
+
+    def height_cb(self, msg):
+        if len(msg.data) < 26: # Sensing 노드 데이터 인덱스 검사
+            return
+            
+        # Sensing 노드의 요철 예측 데이터 추출 (Index 5와 25)
+        h_l, h_r = msg.data[5], msg.data[25]
+        self.left_buffer.append(h_l)
+        self.right_buffer.append(h_r)
+
+        # 지연 버퍼가 채워지기 전에는 제어 보류 (중립 90도 유지)
+        if len(self.left_buffer) < self.rear_delay:
             return
 
-        # [최적화] 다운샘플링 (Nearest Neighbor가 가장 빠름)
-        small_depth = cv2.resize(cv_image, (0, 0), fx=self.scale_factor, fy=self.scale_factor, interpolation=cv2.INTER_NEAREST)
+        # ① Feedforward 연산 (과거 지형 데이터 시간차로 꺼내기)
+        ff_fl = self.left_buffer[-self.front_delay]  # 0.6초 전 데이터
+        ff_fr = self.right_buffer[-self.front_delay]
+        ff_rl = self.left_buffer[0]                  # 1.1초 전 데이터
+        ff_rr = self.right_buffer[0]
 
-        # 3D 변환 및 보정 수행
-        points_stab = self.process_depth_to_stabilized_points(small_depth)
+        # ② Feedback 연산 (50Hz IMU 오차 실시간 보정 mm 환산)
+        fb_pitch = self.kp * math.sin(math.radians(self.current_pitch)) * (self.wheelbase / 2)
+        fb_roll  = self.kp * math.sin(math.radians(self.current_roll)) * (self.track_width / 2)
 
-        # Rviz 확인용 PointCloud 발행
-        header = msg.header
-        header.frame_id = "stabilized_base_link"
-        if points_stab.size > 0:
-            pc2_msg = point_cloud2.create_cloud_xyz32(header, points_stab)
-            self.pub_stab_points.publish(pc2_msg)
+        # ③ 통합 서스펜션 목표 높이 명령 (mm 단위)
+        cmd_heights = [
+            -ff_fl + fb_pitch + fb_roll,  # FL
+            -ff_fr + fb_pitch - fb_roll,  # FR
+            -ff_rl - fb_pitch + fb_roll,  # RL
+            -ff_rr - fb_pitch - fb_roll   # RR
+        ]
+
+        # ④ 편심량 8mm 기반 역기구학 연산 수행 및 서보모터 구동
+        for i, delta_h in enumerate(cmd_heights):
+            ratio = delta_h / self.e
+            ratio = max(-1.0, min(1.0, ratio)) # 8mm 한계 Saturation 보호
+
+            # 역기구학 각도 계산
+            delta_theta = math.degrees(math.asin(ratio))
+
+            # 우측 바퀴 조립 반전 대칭 처리
+            if i % 2 == 1:
+                final_angle = self.neutral_angle - delta_theta
+            else:
+                final_angle = self.neutral_angle + delta_theta
+
+            # 서보모터 동작 범위 보호 (0도 ~ 180도)
+            final_angle = max(0.0, min(180.0, final_angle))
             
-            # MPC용 그리드 맵 발행
-            self.publish_grid_map(points_stab, header)
+            # 실제 서보모터 신호 전송
+            self.kit.servo[self.servo_channels[i]].angle = final_angle
 
-    def process_depth_to_stabilized_points(self, depth_img):
-        rows, cols = depth_img.shape
-        
-        # 다운샘플링된 카메라 파라미터 자동 조정
-        fx_s = self.fx * self.scale_factor
-        fy_s = self.fy * self.scale_factor
-        cx_s = self.cx * self.scale_factor
-        cy_s = self.cy * self.scale_factor
-
-        u, v = np.meshgrid(np.arange(cols), np.arange(rows))
-
-        # 깊이 값 (mm -> m 변환)
-        z_cam = depth_img.astype(np.float32) / 1000.0
-        
-        # [중요] S100D 유효 거리 필터링 (0.2m ~ 4.0m)
-        valid_mask = (z_cam > self.min_dist) & (z_cam < self.max_dist)
-
-        # 2D -> 3D 복원
-        x_cam = (u - cx_s) * z_cam / fx_s
-        y_cam = (v - cy_s) * z_cam / fy_s
-
-        points = np.stack((x_cam[valid_mask], y_cam[valid_mask], z_cam[valid_mask]), axis=-1)
-
-        if points.size == 0:
-            return np.array([])
-
-        # --- 좌표계 변환 ---
-        # 1. Extrinsic (Cam -> Body)
-        points_body = (self.rot_cam_body @ points.T).T + self.trans_cam_body
-
-        # 2. Stabilization (IMU Roll/Pitch 보정)
-        r = R.from_quat(self.current_imu_quat)
-        roll, pitch, yaw = r.as_euler('xyz', degrees=False)
-        
-        # Yaw는 유지, Roll/Pitch는 역보정
-        r_stab = R.from_euler('xyz', [-roll, -pitch, 0], degrees=False)
-        points_stab = (r_stab.as_matrix() @ points_body.T).T
-        
-        return points_stab
-
-    def publish_grid_map(self, points, header):
-        # ... (이전 코드와 동일: 높이 기반 장애물 지도 생성) ...
-        grid_msg = OccupancyGrid()
-        grid_msg.header = header
-        grid_dim = int(self.map_size / self.grid_res)
-        
-        grid_msg.info.resolution = self.grid_res
-        grid_msg.info.width = grid_dim
-        grid_msg.info.height = grid_dim
-        grid_msg.info.origin.position.x = 0.0
-        grid_msg.info.origin.position.y = -self.map_size / 2.0
-        grid_msg.info.origin.position.z = 0.0
-        
-        grid_data = np.zeros((grid_dim, grid_dim), dtype=np.int8)
-        
-        # 좌표 -> 인덱스 변환
-        idx_x = (points[:, 0] / self.grid_res).astype(np.int32)
-        idx_y = ((points[:, 1] + self.map_size/2) / self.grid_res).astype(np.int32)
-        
-        mask = (idx_x >= 0) & (idx_x < grid_dim) & (idx_y >= 0) & (idx_y < grid_dim)
-        
-        valid_x = idx_x[mask]
-        valid_y = idx_y[mask]
-        valid_z = points[mask, 2]
-        
-        # 높이 5cm 이상이면 장애물(100)
-        obstacle_mask = valid_z > 0.05
-        grid_data[valid_y[obstacle_mask], valid_x[obstacle_mask]] = 100
-        
-        grid_msg.data = grid_data.flatten().tolist()
-        self.pub_grid.publish(grid_msg)
+    def stop_driving(self):
+        # 노드가 꺼질 때 주행 모터를 안전하게 정지시키는 방어 코드 (멈춤!)
+        self.get_logger().warn('🛑 [주행 종료] 모터 전원 차단 및 정지합니다.')
+        self.pwm_fl.stop()
+        self.pwm_fr.stop()
+        self.pwm_rl.stop()
+        self.pwm_rr.stop()
+        GPIO.cleanup()
 
 def main(args=None):
     rclpy.init(args=args)
-    node = S100DStabilizerNode()
-    rclpy.spin(node)
-    node.destroy_node()
-    rclpy.shutdown()
+    node = IntegratedTofuController()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.stop_driving() # 꺼질 때 무조건 모터 정지 수행
+        node.destroy_node()
+        rclpy.shutdown()
 
 if __name__ == '__main__':
     main()

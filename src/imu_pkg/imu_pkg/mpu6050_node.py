@@ -1,117 +1,132 @@
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import Imu
-from geometry_msgs.msg import TransformStamped  # 추가
-from tf2_ros import TransformBroadcaster       # 추가
-import smbus
-import math
+from sensor_msgs.msg import Imu, MagneticField
+from geometry_msgs.msg import TransformStamped
+from tf2_ros import TransformBroadcaster
 import numpy as np
 
-class Mpu6050Node(Node):
+# 앞서 설치한 외부 라이브러리 임포트
+try:
+    from icm20948 import ICM20948
+except ImportError:
+    raise RuntimeError("icm20948 라이브러리가 설치되지 않았습니다. 'pip install icm20948'을 실행하세요.")
+
+try:
+    from ahrs.filters import Madgwick
+except ImportError:
+    raise RuntimeError("ahrs 라이브러리가 설치되지 않았습니다. 'pip install ahrs'를 실행하세요.")
+
+class Icm20948MadgwickNode(Node):
     def __init__(self):
-        super().__init__('mpu6050_node')
+        super().__init__('icm20948_madgwick_node')
         
         # 1. 퍼블리셔 및 TF 브로드캐스터 설정
-        self.publisher_ = self.create_publisher(Imu, 'imu/data', 10)
-        self.tf_broadcaster = TransformBroadcaster(self)  # TF 전송용 객체
+        self.imu_pub = self.create_publisher(Imu, 'imu/data', 10)
+        self.mag_pub = self.create_publisher(MagneticField, 'imu/mag', 10) # 지자기 데이터 토픽 추가
+        self.tf_broadcaster = TransformBroadcaster(self)
         
-        # 50Hz 주기로 실행 (0.02초)
-        self.timer = self.create_timer(0.02, self.timer_callback)
+        # 50Hz 주기 (dt = 0.02초)
+        self.dt = 0.02
+        self.timer = self.create_timer(self.dt, self.timer_callback)
 
-        # I2C 설정 (MPU6050 기본 주소 0x68)
+        # 2. ICM-20948 센서 초기화
         try:
-            self.bus = smbus.SMBus(1)
-            self.address = 0x68
-            self.bus.write_byte_data(self.address, 0x6B, 0) # Wake up 센서
-            self.get_logger().info('MPU6050 센서 및 TF 브로드캐스터 준비 완료!')
+            # I2C 버스 1번, 기본 주소 0x69 (모듈에 따라 0x68일 수 있으니 안 되면 바꿔보세요)
+            self.icm = ICM20948(i2c_addr=0x68) 
+            self.get_logger().info('✅ ICM-20948 센서 연결 성공!')
         except Exception as e:
-            self.get_logger().error(f'센서 연결 실패: {e}')
+            self.get_logger().error(f'❌ 센서 연결 실패 (주소를 0x68로 바꿔보세요): {e}')
+            raise e
 
-        # 상보 필터 관련 변수
-        self.alpha = 0.98
-        self.roll = 0.0
-        self.pitch = 0.0
-
-    def read_raw_data(self, addr):
-        try:
-            high = self.bus.read_byte_data(self.address, addr)
-            low = self.bus.read_byte_data(self.address, addr + 1)
-            value = (high << 8) | low
-            if value > 32768: value -= 65536
-            return value
-        except Exception as e:
-            self.get_logger().error(f'I2C 읽기 에러: {e}')
-            return 0
+        # 3. Madgwick 필터 초기화
+        # beta: 필터가 가속도/지자기 데이터를 얼마나 신뢰할지 결정 (기본값 0.1, 높을수록 빠르지만 노이즈 증가)
+        self.madgwick = Madgwick(sampleperiod=self.dt, beta=0.1)
+        
+        # 쿼터니언 초기값: [w, x, y, z] (주의: ahrs 라이브러리는 w가 맨 앞입니다)
+        self.q = np.array([1.0, 0.0, 0.0, 0.0])
 
     def timer_callback(self):
-        # 1. 센서로부터 Raw 데이터 읽기
-        # 가속도 분해능(±2g) = 16384.0, 자이로 분해능(±250°/s) = 131.0
-        acc_x = self.read_raw_data(0x3B) / 16384.0
-        acc_y = self.read_raw_data(0x3D) / 16384.0
-        acc_z = self.read_raw_data(0x3F) / 16384.0
-        gyro_x = self.read_raw_data(0x43) / 131.0
-        gyro_y = self.read_raw_data(0x45) / 131.0
-        gyro_z = self.read_raw_data(0x47) / 131.0 
+        try:
+            # 1. 센서로부터 9축 Raw 데이터 읽기
+            # ax, ay, az (단위: g), gx, gy, gz (단위: degrees/s)
+            ax, ay, az, gx, gy, gz = self.icm.read_accelerometer_gyro_data()
+            # mx, my, mz (단위: uT - 마이크로테슬라)
+            mx, my, mz = self.icm.read_magnetometer_data()
+            
+        except Exception as e:
+            self.get_logger().warn(f'데이터 읽기 실패: {e}')
+            return
 
-        # 2. 가속도계로 현재 각도 계산 (단위: Degree)
-        acc_roll = math.atan2(acc_y, acc_z) * 180 / math.pi
-        acc_pitch = math.atan2(-acc_x, math.sqrt(acc_y**2 + acc_z**2)) * 180 / math.pi
+        # 2. 단위 변환 (ROS 표준 및 Madgwick 필터 요구사항 맞춤)
+        # 가속도: g -> m/s^2 변환
+        accel_mss = np.array([ax, ay, az]) * 9.80665
+        # 자이로: deg/s -> rad/s 변환
+        gyro_rads = np.radians(np.array([gx, gy, gz]))
+        # 지자기: uT (Madgwick 필터는 내부적으로 정규화하므로 그대로 사용)
+        mag_ut = np.array([mx, my, mz])
 
-        # 3. 상보 필터 (Complementary Filter) 적용
-        dt = 0.02 
-        self.roll = self.alpha * (self.roll + gyro_x * dt) + (1 - self.alpha) * acc_roll
-        self.pitch = self.alpha * (self.pitch + gyro_y * dt) + (1 - self.alpha) * acc_pitch
+        # 3. 9축 Madgwick 필터 업데이트 (MARG: Magnetic, Angular Rate, and Gravity)
+        # 이전 쿼터니언(self.q)에 현재 센서 값을 넣어 새로운 자세를 도출합니다.
+        self.q = self.madgwick.updateMARG(self.q, gyr=gyro_rads, acc=accel_mss, mag=mag_ut)
 
-        # 오일러 각(Roll, Pitch)을 쿼터니언으로 변환
-        q = self.euler_to_quaternion(self.roll, self.pitch, 0)
+        # ahrs 라이브러리의 쿼터니언은 [w, x, y, z] 순서이므로, ROS용 [x, y, z, w]로 분리
+        qw, qx, qy, qz = self.q
 
         # 4. ROS 2 Imu 메시지 발행
+        now = self.get_clock().now().to_msg()
+        
         imu_msg = Imu()
-        imu_msg.header.stamp = self.get_clock().now().to_msg()
+        imu_msg.header.stamp = now
         imu_msg.header.frame_id = 'imu_link'
         
-        imu_msg.orientation.x, imu_msg.orientation.y, imu_msg.orientation.z, imu_msg.orientation.w = q
+        # 방향 (필터링된 쿼터니언)
+        imu_msg.orientation.x = qx
+        imu_msg.orientation.y = qy
+        imu_msg.orientation.z = qz
+        imu_msg.orientation.w = qw
         
-        imu_msg.angular_velocity.x = np.radians(gyro_x)
-        imu_msg.angular_velocity.y = np.radians(gyro_y)
-        imu_msg.angular_velocity.z = np.radians(gyro_z)
+        # 각속도 및 선형 가속도
+        imu_msg.angular_velocity.x = gyro_rads[0]
+        imu_msg.angular_velocity.y = gyro_rads[1]
+        imu_msg.angular_velocity.z = gyro_rads[2]
 
-        imu_msg.linear_acceleration.x = acc_x * 9.80665
-        imu_msg.linear_acceleration.y = acc_y * 9.80665
-        imu_msg.linear_acceleration.z = acc_z * 9.80665
+        imu_msg.linear_acceleration.x = accel_mss[0]
+        imu_msg.linear_acceleration.y = accel_mss[1]
+        imu_msg.linear_acceleration.z = accel_mss[2]
 
-        self.publisher_.publish(imu_msg)
+        self.imu_pub.publish(imu_msg)
 
-        # 5. TF 브로드캐스팅 (odom -> base_link 관계 정의)
+        # (선택) 지자기 데이터도 별도로 퍼블리시 (디버깅/기타 노드용)
+        mag_msg = MagneticField()
+        mag_msg.header.stamp = now
+        mag_msg.header.frame_id = 'imu_link'
+        mag_msg.magnetic_field.x = mag_ut[0] / 1000000.0  # uT를 Tesla로 변환
+        mag_msg.magnetic_field.y = mag_ut[1] / 1000000.0
+        mag_msg.magnetic_field.z = mag_ut[2] / 1000000.0
+        self.mag_pub.publish(mag_msg)
+
+        # 5. TF 브로드캐스팅 (odom -> base_link)
         t = TransformStamped()
-        t.header.stamp = self.get_clock().now().to_msg()
-        t.header.frame_id = 'odom'           # 기준 수평면
-        t.child_frame_id = 'base_link'       # 로봇 본체
+        t.header.stamp = now
+        t.header.frame_id = 'odom'
+        t.child_frame_id = 'base_link'
         
-        # 로봇의 위치 이동은 0으로 설정 (회전만 반영)
+        # 위치는 고정
         t.transform.translation.x = 0.0
         t.transform.translation.y = 0.0
         t.transform.translation.z = 0.0
         
-        # 필터링된 쿼터니언 값 적용
-        t.transform.rotation.x = q[0]
-        t.transform.rotation.y = q[1]
-        t.transform.rotation.z = q[2]
-        t.transform.rotation.w = q[3]
+        # 회전 적용
+        t.transform.rotation.x = qx
+        t.transform.rotation.y = qy
+        t.transform.rotation.z = qz
+        t.transform.rotation.w = qw
 
         self.tf_broadcaster.sendTransform(t)
 
-    def euler_to_quaternion(self, r, p, y):
-        r, p, y = np.radians([r, p, y])
-        qx = np.sin(r/2) * np.cos(p/2) * np.cos(y/2) - np.cos(r/2) * np.sin(p/2) * np.sin(y/2)
-        qy = np.cos(r/2) * np.sin(p/2) * np.cos(y/2) + np.sin(r/2) * np.cos(p/2) * np.sin(y/2)
-        qz = np.cos(r/2) * np.cos(p/2) * np.sin(y/2) - np.sin(r/2) * np.sin(p/2) * np.cos(y/2)
-        qw = np.cos(r/2) * np.cos(p/2) * np.cos(y/2) + np.sin(r/2) * np.sin(p/2) * np.sin(y/2)
-        return [qx, qy, qz, qw]
-
 def main(args=None):
     rclpy.init(args=args)
-    node = Mpu6050Node()
+    node = Icm20948MadgwickNode()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

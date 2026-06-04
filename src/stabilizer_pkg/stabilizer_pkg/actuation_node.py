@@ -20,7 +20,7 @@ class ActuationEngine(Node):
         super().__init__('actuation_engine')
 
         # ── 1. 하드웨어 스펙 파라미터 선언 ──
-        self.declare_parameter('eccentricity_mm', 15.0)  # 편심량 (e)
+        self.declare_parameter('eccentricity_mm', 8.0)  # 편심량 (e)
         self.declare_parameter('neutral_angle_deg', 90.0) # 평지 기준 중립 각도
         
         self.e = self.get_parameter('eccentricity_mm').value
