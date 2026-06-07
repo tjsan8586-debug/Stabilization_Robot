@@ -1,30 +1,75 @@
 import time
-from adafruit_servokit import ServoKit
-
-print("--- 바퀴 모터 3초 제어 테스트 시작 ---")
+import math
+import sys
 
 try:
-    # 1. 16채널 서보키트 보드 연결 (사진의 SDA/SCL 핀을 통해 통신)
-    kit = ServoKit(channels=16)
-    
-    # 2. 바퀴가 연결된 1번 채널 모터의 신호 범위 세팅
-    kit.servo[1].set_pulse_width_range(500, 2500)
-    
-    # 3. 바퀴 앞으로 돌리기 (180도 방향으로 최대 구동)
-    print("🚀 바퀴를 앞으로 회전합니다! (3초 동안)")
-    kit.servo[1].angle = 180
-    
-    # 4. 3초 동안 달리기 상태 유지
-    time.sleep(3.0)
-    
-    # 5. 바퀴 정지 (일반적인 서보 제어에서 중간값인 90도는 정지 또는 중립 위치를 뜻합니다)
-    print("🛑 3초 경과! 바퀴를 정지합니다.")
-    kit.servo[1].angle = 90
+    import RPi.GPIO as GPIO
+except ImportError:
+    print("❌ 라즈베리 파이 환경이 아닙니다. 실차에서 실행해주세요.")
+    sys.exit(1)
 
-    print("테스트가 성공적으로 완료되었습니다.")
+# ── 1. 물리 파라미터 기반 등속 Duty Cycle 계산 ──
+v = 0.5               # 목표 등속도 (0.5 m/s)
+r = 0.0425            # 바퀴 반지름 (42.5 mm -> 0.0425 m)
+max_motor_rpm = 300.0 # 모터 최대 RPM
 
-except ValueError:
-    print("\n[에러] 모터 드라이버 보드(0x40)를 찾을 수 없습니다.")
-    print("팁: 사진 속 센서가 꽂힌 빵판의 SDA/SCL 라인에 모터 보드의 SDA/SCL도 함께 잘 연결되었는지 확인하세요.")
-except Exception as e:
-    print(f"\n[기타 에러]: {e}")
+target_rpm = (v * 60) / (2 * math.pi * r)
+driving_duty = (target_rpm / max_motor_rpm) * 100.0
+driving_duty = max(0.0, min(100.0, driving_duty)) # 약 37.4% 고정
+
+# ── 2. 라즈베리 파이 5 추천 안전 하드웨어 PWM BCM 핀맵 ──
+PIN_FL = 12  # 앞왼쪽 (물리 32번 기둥)
+PIN_FR = 13  # 앞오른쪽 (물리 33번 기둥)
+PIN_RL = 18  # 뒤왼쪽 (물리 12번 기둥)
+PIN_RR = 19  # 뒤오른쪽 (물리 35번 기둥)
+
+print("⚙️ [하드웨어] GPIO 핀 모드 설정 중...")
+GPIO.setmode(GPIO.BCM)
+pins = [PIN_FL, PIN_FR, PIN_RL, PIN_RR]
+
+for pin in pins:
+    GPIO.setup(pin, GPIO.OUT)
+
+# 1kHz 주파수로 각 바퀴의 하드웨어 PWM 인스턴스 전역 생성
+global pwm_fl, pwm_fr, pwm_rl, pwm_rr
+pwm_fl = GPIO.PWM(PIN_FL, 1000)
+pwm_fr = GPIO.PWM(PIN_FR, 1000)
+pwm_rl = GPIO.PWM(PIN_RL, 1000)
+pwm_rr = GPIO.PWM(PIN_RR, 1000)
+
+print(f"🚀 [구동 시작] 4륜 동시 0.5 m/s 등속 주행 테스트 (출력: {driving_duty:.1f}%)")
+print("⚠️  주의: 바퀴를 반드시 공중에 띄우고 테스트하십시오! (3초 후 구동)")
+time.sleep(3.0)
+
+try:
+    # 4개 바퀴 전압 공급 시작!
+    pwm_fl.start(driving_duty)
+    pwm_fr.start(driving_duty)
+    pwm_rl.start(driving_duty)
+    pwm_rr.start(driving_duty)
+    
+    print("🏃 로봇이 전진하고 있습니다... (5초간 구동)")
+    time.sleep(5.0)
+
+except KeyboardInterrupt:
+    print("\n🛑 사용자에 의해 테스트가 강제 중단되었습니다.")
+
+finally:
+    print("🛑 [테스트 종료] 모터 급제동 및 라즈베리 파이 5 소멸자 버그 방어 알고리즘 가동")
+    
+    # 파이 5 가비지 컬렉터 충돌 방지를 위해 수동 파괴
+    for motor_name in ['pwm_fl', 'pwm_fr', 'pwm_rl', 'pwm_rr']:
+        if motor_name in globals():
+            try:
+                globals()[motor_name].stop()
+            except Exception:
+                pass
+            del globals()[motor_name]
+            
+    try:
+        GPIO.cleanup()
+    except Exception:
+        pass
+
+    print("✅ 하드웨어 정리 완료. 안전하게 종료되었습니다.")
+    sys.exit(0)

@@ -16,7 +16,7 @@ class OptimizedDownsampledEngine(Node):
         # ── 1. ROS 2 파라미터 선언 ──
         self.declare_parameter('cam_height', 0.200)
         self.declare_parameter('tilt_angle_deg', 45.0)
-        self.declare_parameter('wheel_y_offset', 0.075)
+        self.declare_parameter('wheel_y_offset', 0.36)
         self.declare_parameter('fx', 560.0)
         self.declare_parameter('fy', 560.0)
         self.declare_parameter('cx', 320.0)
